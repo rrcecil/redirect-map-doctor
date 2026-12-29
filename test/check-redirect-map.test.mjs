@@ -351,7 +351,7 @@ describe('--live', () => {
     assert.ok(span >= (requests.length - 1) * 100 - 60, `${requests.length} requests in ${span} ms`);
     for (const { headers } of requests) {
       assert.deepEqual(Object.keys(headers).sort(), ['accept', 'connection', 'host', 'user-agent']);
-      assert.equal(headers['user-agent'], 'redirect-map-script/1.0');
+      assert.equal(headers['user-agent'], 'redirect-map-doctor/1.0');
     }
   });
 

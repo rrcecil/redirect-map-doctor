@@ -25,7 +25,7 @@ With --live (only use it with a map you trust):
 
 Exit code: 0 if there is nothing to fix, 1 if there is or the check couldn't run.`;
 
-const USER_AGENT = 'redirect-map-script/1.0';
+const USER_AGENT = 'redirect-map-doctor/1.0';
 const AT_ONCE = 2; // rows checked side by side
 const MAX_HOPS = 10; // redirects followed per row
 const GIVE_UP_AFTER = 5; // requests in a row that the old site doesn't answer

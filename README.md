@@ -1,6 +1,6 @@
-# Redirect map template and checker
+# Redirect Map Doctor
 
-A spreadsheet for planning a website move, and a script that tells you what's wrong with it: old addresses listed twice, loops, chains, missing or broken URLs, and pages that all get sent to the homepage.
+A redirect map template for planning a website move, and a script that tells you what's wrong with it: old addresses listed twice, loops, chains, missing or broken URLs, and pages that all get sent to the homepage.
 
 One row per old address, with the new address beside it. Run the script on the file before launch, then run it with `--live` once the redirects are on to compare each one with the map.
 
@@ -87,7 +87,7 @@ Use it on a site you run or have permission to check. It is built to be gentle:
 - It asks for headers only (HEAD). It sends a normal GET if the server drops the connection or answers HEAD with an error (other than 410, 429 or 503).
 - It stops if the old site says 429 (too many requests), says 503 (too busy) three times in a row, or leaves 5 requests in a row unanswered. It then says how many rows were checked and shows what it found in them.
 - Trouble on another site that a row redirects to is a finding on that row and doesn't stop the run. If that site says 429, it isn't asked again.
-- It sends no cookies, logins or form data. It calls itself `redirect-map-script/1.0`.
+- It sends no cookies, logins or form data. It calls itself `redirect-map-doctor/1.0`.
 
 Each redirect and each landing page is a request too, so expect about two per row.
 
