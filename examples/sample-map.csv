@@ -1,0 +1,13 @@
+Old URL,New URL,Code (301 / 308 / 404 / 410),Match (Same page / Merged / Removed),Found in,Clicks (your period),Status (To do / Live / Checked / Fix),Tested on,Code seen,Hops,Lands on,Notes
+https://www.example.com/lawn-care.html,https://www.example.com/services/lawn-care/,301,Same page,Sitemap,120,To do,,,,,Correct row
+https://www.example.com/price-list.pdf,,410,Removed,File link,4,To do,,,,,"Correct row: removed on purpose, nothing similar"
+https://www.example.com/lawn-care.html,https://www.example.com/services/,301,Same page,Analytics,120,To do,,,,,Already on row 2 with a different New URL
+https://www.example.com/contact-us,https://www.example.com/contact.php,301,Same page,CMS,35,To do,,,,,Goes through the next row
+https://www.example.com/contact.php,https://www.example.com/contact/,301,Same page,CMS,8,To do,,,,,Correct row
+https://www.example.com/spring,https://www.example.com/seasonal,301,Merged,Sitemap,12,To do,,,,,Circles with the next row
+https://www.example.com/seasonal,https://www.example.com/spring,301,Merged,Sitemap,9,To do,,,,,Circles with the row above
+https://www.example.com/about/,https://www.example.com/about/,301,Same page,Sitemap,40,To do,,,,,Points to itself
+https://www.example.com/team,,,,Analytics,6,To do,,,,,"No New URL, and nothing says it was removed"
+www.example.com/faq,https://www.example.com/help/,301,Same page,Analytics,3,To do,,,,,No https:// at the start
+https://www.example.com/gallery,https://www.example.com/,301,Merged,Sitemap,15,To do,,,,,Sent to the homepage
+https://www.example.com/quote,https://www.example.com/estimate/,302,Same page,CMS,22,To do,,,,,A temporary code

@@ -1,0 +1,10 @@
+Old URL,New URL,Code (301 / 308 / 404 / 410),Match (Same page / Merged / Removed),Found in,Clicks (your period),Status (To do / Live / Checked / Fix),Tested on,Code seen,Hops,Lands on,Notes
+https://www.example.com/home,https://www.example.com/,301,Same page,Analytics,,To do,,,,,"SAMPLE ROW for an invented site: delete before use. An old homepage address."
+https://www.example.com/lawn-care.html,https://www.example.com/services/lawn-care/,301,Same page,Sitemap,,To do,,,,,"SAMPLE ROW: delete before use. Same page, new address."
+https://www.example.com/lawn-care.html/,https://www.example.com/services/lawn-care/,301,Same page,Analytics,,To do,,,,,"SAMPLE ROW: delete before use. The same old address with a trailing slash is a separate row, if the old site served it."
+https://www.example.com/spring-cleanup,https://www.example.com/services/seasonal-cleanup/,301,Merged,Sitemap,,To do,,,,,"SAMPLE ROW: delete before use. Two old pages merged into one new page."
+https://www.example.com/fall-cleanup,https://www.example.com/services/seasonal-cleanup/,301,Merged,Sitemap,,To do,,,,,"SAMPLE ROW: delete before use. Second half of the merge above."
+https://www.example.com/contact-us,https://www.example.com/contact/,301,Same page,CMS,,To do,,,,,"SAMPLE ROW: delete before use. The old site already redirected this to /contact.php. Point it straight at the final page, not at /contact.php."
+https://www.example.com/images/patio-before.jpg,https://www.example.com/img/patio-before.jpg,301,Same page,File link,,To do,,,,,"SAMPLE ROW: delete before use. Images and files move too."
+https://www.example.com/files/price-list-2024.pdf,,410,Removed,File link,,To do,,,,,"SAMPLE ROW: delete before use. Removed on purpose with nothing similar: no redirect, and never to the homepage."
+http://example.com/about,https://www.example.com/about/,301,Same page,Analytics,,To do,,,,,"SAMPLE ROW: delete before use. An http and non-www version. Usually one site-wide rule covers these; test your top pages in each form anyway."
