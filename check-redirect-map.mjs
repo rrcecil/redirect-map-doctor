@@ -2,7 +2,7 @@
 // Checks a website move's redirect map: a CSV with an Old URL and a New URL column.
 // Needs Node 20 or newer and nothing else. See README.md.
 
-import { readFileSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -14,10 +14,10 @@ Without --live, only the file is read and nothing is sent anywhere.
 
   --live            also request each old URL and compare the answer with the map
   --report <file>   write a CSV copy of the map with the results filled in
-                    (replaces that file if it already exists)
+                    (replaces an older report, never any other file)
   --help            show this text
 
-With --live:
+With --live (only use it with a map you trust):
   --host <name>     check only old URLs on this site, if the map covers several
   --max <number>    most rows to check, 1 to 5000 (default 500)
   --delay <ms>      gap between requests, 100 to 60000 (default 250)
@@ -28,10 +28,12 @@ Exit code: 0 if there is nothing to fix, 1 if there is or the check couldn't run
 const USER_AGENT = 'redirect-map-script/1.0';
 const AT_ONCE = 2; // rows checked side by side
 const MAX_HOPS = 10; // redirects followed per row
-const GIVE_UP_AFTER = 5; // unanswered requests in a row
+const GIVE_UP_AFTER = 5; // requests in a row that one site doesn't answer
+const BUSY_LIMIT = 3; // 503 answers in a row from one site
 const SHOW = 40; // findings printed per section
 const REDIRECTS = [301, 302, 303, 307, 308];
 const LIVE_COLUMNS = ['Tested on', 'Code seen', 'Hops', 'Lands on'];
+const VERDICTS = ['Fix', 'Look', 'OK', 'Not checked'];
 
 class Stop extends Error {}
 
@@ -123,30 +125,47 @@ function loadMap(path) {
       });
     });
     if (!rows.length) throw new Stop('The map has column titles but no rows.');
-    return { titles, rows, hasCode: at.Code >= 0 };
+    return { titles, rows, at, hasCode: at.Code >= 0 };
   }
   throw new Stop('Row 1 needs the column titles "Old URL" and "New URL". The template has them.');
 }
 
 // ---------- URLs ----------
 
-function readUrl(text) {
-  if (text === '') return { text, blank: true };
-  if (!/^https?:\/\/[^/]/i.test(text)) return { text, problem: 'It needs the full address, starting with https:// or http://.' };
-  if (/[\s\\]/.test(text)) return { text, problem: 'It has a space, line break or backslash in it.' };
+// Hides the login in any address inside a text: https://name:secret@site becomes https://***@site.
+const hideLogin = (text) => text.replace(/(https?:[\\/]*|[a-z][a-z0-9+.-]*:\/\/)[^\s\\/?#]*@/gi, '$1***@');
+// In a cell that isn't a valid address, there's no telling where a login ends, so everything up to the
+// last @ goes. An @ in the path, as in site.com/@name, stays.
+function hideAll(text) {
+  const [scheme] = text.match(/^[a-z][a-z0-9+.-]*:[\\/]+/i) ?? [''];
+  const end = text.lastIndexOf('@');
+  const before = text.slice(scheme.length, end);
+  const login = end >= scheme.length && (before.includes(':') || !/[\\/?#]/.test(before));
+  return login ? `${scheme}***${text.slice(end)}` : hideLogin(text);
+}
+
+function readUrl(raw) {
+  const url = parseUrl(raw);
+  return { ...url, raw, text: url.problem ? hideAll(raw) : hideLogin(raw) };
+}
+
+function parseUrl(text) {
+  if (text === '') return { blank: true };
+  if (!/^https?:\/\/[^/]/i.test(text)) return { problem: 'It needs the full address, starting with https:// or http://.' };
+  if (/[\s\\]/.test(text)) return { problem: 'It has a space, line break or backslash in it.' };
   let url;
   try {
     url = new URL(text);
   } catch {
-    return { text, problem: "It isn't a valid web address." };
+    return { problem: "It isn't a valid web address." };
   }
   if (url.username || url.password) {
-    return { text: '(address with a login in it)', problem: 'It has a username or password in it. Take that out.' };
+    return { problem: 'It has a username or password in it. Take that out.' };
   }
   if (!/[.:]/.test(url.hostname) && url.hostname !== 'localhost') {
-    return { text, problem: `"${url.hostname}" isn't a full site name.` };
+    return { problem: "It isn't a full site name." };
   }
-  return { text, url };
+  return { url };
 }
 
 // One spelling per address: host in lower case, %c3 as %C3. Path case and the last slash still count.
@@ -171,8 +190,7 @@ function checkFile({ rows, hasCode }) {
     else {
       const first = byOld.get(key(row.old.url));
       if (!first) byOld.set(key(row.old.url), row);
-      else if (sameTarget(first, row)) look(row, 'duplicate', `Already on row ${first.number}, going to the same place. One of them can go.`);
-      else fix(row, 'duplicate', `Already on row ${first.number}, going somewhere else. Keep one.`);
+      else checkDuplicate(row, first);
       if (row.old.url.hash) look(row, 'hash-in-old', 'Browsers never send the part after #, so a server redirect can\'t act on it.');
     }
 
@@ -190,7 +208,7 @@ function checkFile({ rows, hasCode }) {
   }
 
   const moved = rows.filter((row) => row.old.url && row.new.url);
-  for (const row of moved) followInMap(row, byOld);
+  followInMap(moved, byOld);
 
   const toHome = moved.filter((row) => isHome(row.new.url) && !isHome(row.old.url));
   for (const row of toHome) look(row, 'to-homepage', 'Goes to the homepage. Use the closest matching page, or 404 or 410 if there is none.');
@@ -200,38 +218,64 @@ function checkFile({ rows, hasCode }) {
   return whole;
 }
 
-function sameTarget(a, b) {
-  if (a.new.url && b.new.url) return full(a.new.url) === full(b.new.url);
-  return a.removed && b.removed;
+function checkDuplicate(row, first) {
+  const where = `Already on row ${first.number}`;
+  if (row.removed && first.removed) return look(row, 'duplicate', `${where}, also as removed. One of them can go.`);
+  if (row.new.blank && first.new.blank) return fix(row, 'duplicate', `${where}, and New URL is blank on both. Keep one.`);
+  const same = row.new.url && first.new.url ? full(row.new.url) === full(first.new.url) : row.new.raw === first.new.raw;
+  if (same) return look(row, 'duplicate', `${where} with the same New URL. One of them can go.`);
+  return fix(row, 'duplicate', `${where} with a different New URL. Keep one.`);
 }
 
-// Follows a row's New URL through the rest of the map.
-function followInMap(row, byOld) {
-  const start = key(row.old.url);
-  let target = row.new;
-  if (key(target.url) === start) {
-    fix(row, 'self', "Old URL and New URL are the same address. If the page isn't moving, it doesn't need a row.");
-    return;
-  }
-  const seen = new Set([start]);
-  while (byOld.has(key(target.url))) {
-    const here = key(target.url);
-    if (seen.has(here)) {
-      fix(row, 'loop', here === start
-        ? `Comes back to itself after ${seen.size} redirects, so the page never loads.`
-        : 'Leads into a loop further along, so the page never loads.');
-      return;
+// Follows each New URL through the rest of the map. Every address is worked out once and
+// remembered, so a long chain costs no more than a short one.
+function followInMap(moved, byOld) {
+  // For an address in the map: how many redirects follow it, and how that ends.
+  const known = new Map();
+
+  function workOut(start) {
+    const path = [];
+    const placeOf = new Map();
+    let here = start;
+    let end;
+    for (;;) {
+      if (known.has(here)) { end = known.get(here); break; }
+      if (placeOf.has(here)) {
+        const circle = path.splice(placeOf.get(here));
+        for (const row of circle) known.set(key(row.old.url), { hops: circle.length, loop: true, inside: true });
+        end = known.get(here);
+        break;
+      }
+      const row = byOld.get(here);
+      if (!row) { end = { hops: 0 }; break; }
+      if (row.removed) { end = { hops: 0, removedOn: row.number }; break; }
+      if (!row.new.url) { end = { hops: 0, unknown: true }; break; } // that row has its own finding
+      placeOf.set(here, path.length);
+      path.push(row);
+      here = key(row.new.url);
     }
-    seen.add(here);
-    const next = byOld.get(here);
-    if (next.removed) {
-      fix(row, 'to-removed', `Goes to an address that row ${next.number} removes.`);
-      return;
+    for (const row of path.reverse()) {
+      end = end.loop
+        ? { hops: 0, loop: true }
+        : { ...end, hops: end.hops + 1, finalText: end.finalText ?? row.new.text };
+      known.set(key(row.old.url), end);
     }
-    if (!next.new.url) return; // that row has its own finding
-    target = next.new;
+    return end;
   }
-  if (seen.size > 1) fix(row, 'chain', `Takes ${seen.size} redirects to arrive. Send it straight to ${target.text}`);
+
+  for (const row of moved) {
+    const start = key(row.old.url);
+    if (key(row.new.url) === start) {
+      fix(row, 'self', "Old URL and New URL are the same address. If the page isn't moving, it doesn't need a row.");
+      continue;
+    }
+    if (byOld.get(start) !== row) continue; // a duplicate: only the first row is followed
+    const end = known.get(start) ?? workOut(start);
+    if (end.inside) fix(row, 'loop', `Comes back to itself after ${end.hops} redirects, so the page never loads.`);
+    else if (end.loop) fix(row, 'loop', 'Leads into a loop further along, so the page never loads.');
+    else if (end.removedOn) fix(row, 'to-removed', `Goes to an address that row ${end.removedOn} removes.`);
+    else if (!end.unknown && end.hops > 1) fix(row, 'chain', `Takes ${end.hops} redirects to arrive. Send it straight to ${end.finalText}`);
+  }
 }
 
 // ---------- Checking the live site ----------
@@ -254,6 +298,13 @@ function request(url, method, timeout) {
       error: error.name === 'AbortError' ? `no answer within ${count(timeout / 1000, 'second')}` : `the request failed (${error.code ?? error.message})`,
       dropped: error.code === 'ECONNRESET',
     }));
+    // A 101 answer switches the connection to something that isn't a web page.
+    sent.on('upgrade', (answer, socket) => {
+      socket.destroy();
+      resolve({ status: answer.statusCode });
+    });
+    // Last resort, so no answer at all can leave a row waiting. Does nothing if one of the above came first.
+    sent.on('close', () => resolve({ error: 'the connection closed without an answer' }));
     sent.end();
   });
 }
@@ -261,8 +312,8 @@ function request(url, method, timeout) {
 function makeAsker({ delay, timeout }) {
   const answers = new Map(); // each address is asked for once, however many rows lead to it
   const state = { stopped: '' };
+  const inARow = new Map(); // per site: { silent, busy }
   let nextSlot = 0;
-  let unanswered = 0;
 
   async function send(url, method) {
     const now = Date.now();
@@ -275,11 +326,19 @@ function makeAsker({ delay, timeout }) {
 
   async function ask(url) {
     let answer = await send(url, 'HEAD');
-    // Some servers mishandle HEAD, so an error is confirmed with GET.
-    if (answer.dropped || (answer.status >= 400 && ![410, 429].includes(answer.status))) answer = await send(url, 'GET');
-    if (answer.status === 429) state.stopped ||= 'the server said it was getting too many requests (429)';
-    unanswered = answer.error ? unanswered + 1 : 0;
-    if (unanswered >= GIVE_UP_AFTER) state.stopped ||= `${GIVE_UP_AFTER} requests in a row got no answer`;
+    // Some servers mishandle HEAD, so an error is confirmed with GET. A busy server isn't asked twice.
+    if (answer.dropped || (answer.status >= 400 && ![410, 429, 503].includes(answer.status))) answer = await send(url, 'GET');
+    if (answer.stopped) return answer;
+
+    // Counted per site: when a new site is down, the old one still answers in between.
+    const name = new URL(url).host;
+    const streak = inARow.get(name) ?? { silent: 0, busy: 0 };
+    streak.silent = answer.error ? streak.silent + 1 : 0;
+    streak.busy = answer.status === 503 ? streak.busy + 1 : 0;
+    inARow.set(name, streak);
+    if (answer.status === 429) state.stopped ||= `${name} said it was getting too many requests (429)`;
+    if (streak.busy >= BUSY_LIMIT) state.stopped ||= `${name} said it was too busy (503) ${BUSY_LIMIT} times in a row`;
+    if (streak.silent >= GIVE_UP_AFTER) state.stopped ||= `${name} didn't answer ${GIVE_UP_AFTER} requests in a row`;
     return answer;
   }
 
@@ -404,7 +463,7 @@ async function checkLive(rows, whole, options) {
   await Promise.all(Array.from({ length: AT_ONCE }, worker));
 
   const missed = queue.filter((row) => !row.seen || row.seen.stopped);
-  if (missed.length) fix(whole, 'live-not-checked', `Stopped early: ${asker.stopped}. ${count(missed.length, 'row')} not checked.`);
+  if (missed.length) fix(whole, 'live-not-checked', `Stopped early: ${asker.stopped}. ${queue.length - missed.length} of ${count(queue.length, 'row')} checked, ${missed.length} not. Try again later, with a longer --delay.`);
   for (const row of missed) row.seen = undefined;
   console.log();
 }
@@ -413,7 +472,7 @@ async function checkLive(rows, whole, options) {
 
 const count = (number, word) => `${number} ${word}${number === 1 ? '' : 's'}`;
 // Control characters in a cell could otherwise change what the terminal shows.
-const plain = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '?');
+const plain = (text) => hideLogin(String(text)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '?');
 const verdict = (row) => (row.findings.some((f) => f.level === 'fix') ? 'Fix' : row.findings.length ? 'Look' : 'OK');
 
 function printSeen(row) {
@@ -440,12 +499,44 @@ function printFindings(title, level, rows, whole) {
 
 // Spreadsheets can run a cell that starts with one of these, so it gets a ' in front.
 function csvCell(value) {
-  let text = String(value ?? '');
+  let text = hideLogin(String(value ?? ''));
   if (/^\s*[=+\-@]/.test(text) || /^[\t\r]/.test(text)) text = `'${text}`;
   return /[",;\t\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-function writeReport(path, map, live) {
+// True for a file this script wrote earlier: its opening mark, its columns, and only its own words under Result.
+function isReport(path) {
+  const text = readFileSync(path, 'utf8');
+  if (text === '') return true; // nothing to lose
+  if (!text.startsWith('\uFEFF')) return false;
+  let rows;
+  try {
+    rows = parseCsv(text.slice(1), ',');
+  } catch {
+    return false;
+  }
+  const [titles, ...body] = rows;
+  if (['Old URL', 'New URL', 'Result', 'Findings'].some((name) => findColumn(titles, name) < 0)) return false;
+  const result = findColumn(titles, 'Result');
+  return body.every((cells) => ['', ...VERDICTS].includes(cells[result] ?? ''));
+}
+
+// Runs before any request, so a bad --report path can't waste a whole --live run.
+function prepareReport(path) {
+  const exists = existsSync(path);
+  let mine;
+  try {
+    closeSync(openSync(path, exists ? 'r+' : 'wx'));
+    if (!exists) unlinkSync(path); // only a test; the real one is written at the end
+    mine = !exists || isReport(path);
+  } catch (error) {
+    throw new Stop(`Can't write ${path} (${error.code ?? 'unknown error'}). Check the folder exists and the file isn't open in another program. Nothing was requested.`);
+  }
+  if (!mine) throw new Stop(`${path} already exists and isn't a report from this script. Give --report another name. Nothing was requested.`);
+  return exists ? 'w' : 'wx';
+}
+
+function writeReport(path, mode, map, live) {
   const titles = [...map.titles];
   const place = (name) => {
     const found = findColumn(titles, name);
@@ -457,8 +548,13 @@ function writeReport(path, map, live) {
   const now = new Date();
   const today = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
 
-  const lines = map.rows.map((row) => {
+  const lines = [];
+  for (const row of map.rows) {
+    // Blank rows stay, so "row 7" is row 7 in the report too.
+    while (lines.length + 2 < row.number) lines.push(titles.map(() => ''));
     const cells = Array.from({ length: Math.max(titles.length, row.cells.length) }, (_, i) => row.cells[i] ?? '');
+    if (row.old.problem) cells[map.at['Old URL']] = row.old.text;
+    if (row.new.problem) cells[map.at['New URL']] = row.new.text;
     if (live) {
       const seen = row.seen;
       const values = seen ? [today, seen.codes[0] ?? 'no answer', seen.hops, seen.lands.href] : ['', '', '', ''];
@@ -466,12 +562,12 @@ function writeReport(path, map, live) {
     }
     cells[resultAt] = live && !row.seen && verdict(row) !== 'Fix' ? 'Not checked' : verdict(row);
     cells[findingsAt] = row.findings.map((f) => `${f.kind}: ${f.text}`).join(' | ');
-    return cells;
-  });
+    lines.push(cells);
+  }
   // The mark at the start tells Excel the file is UTF-8.
   const text = `\uFEFF${[titles, ...lines].map((cells) => cells.map(csvCell).join(',')).join('\r\n')}\r\n`;
   try {
-    writeFileSync(path, text);
+    writeFileSync(path, text, { flag: mode });
   } catch (error) {
     throw new Stop(`Can't write ${path} (${error.code ?? 'unknown error'}). Is it open in another program?`);
   }
@@ -531,6 +627,7 @@ async function main() {
   if (options.help) return console.log(HELP);
 
   const map = loadMap(options.path);
+  const reportMode = options.report && prepareReport(options.report);
   const whole = checkFile(map);
   const removed = map.rows.filter((row) => row.removed).length;
   console.log(`${count(map.rows.length, 'row')} in ${options.path}, ${removed} marked as removed\n`);
@@ -538,7 +635,7 @@ async function main() {
 
   const toFix = printFindings('TO FIX', 'fix', map.rows, whole);
   const toLook = printFindings('WORTH A LOOK', 'look', map.rows, whole);
-  if (options.report) writeReport(options.report, map, options.live);
+  if (options.report) writeReport(options.report, reportMode, map, options.live);
   console.log(`Result: ${toFix} to fix, ${toLook} worth a look.${options.live ? '' : ' The file only; nothing was requested.'}`);
   process.exitCode = toFix ? 1 : 0;
 }

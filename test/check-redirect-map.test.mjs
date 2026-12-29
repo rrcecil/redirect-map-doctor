@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,6 +61,17 @@ describe('the file', () => {
     assert.equal(different.code, 1);
   });
 
+  test('duplicates with a blank New URL say so', async () => {
+    const both = await run(map(`${A}/a,,301,`, `${A}/a,,301,`));
+    assert.match(both.out, /row 3, duplicate: .*\n +Already on row 2, and New URL is blank on both/);
+    const removed = await run(map(`${A}/a,,410,`, `${A}/a,,404,`));
+    assert.match(removed.out, /row 3, duplicate: .*\n +Already on row 2, also as removed/);
+    assert.equal(removed.code, 0);
+    const one = await run(map(`${A}/a,,410,`, `${A}/a,${A}/x,301,`));
+    assert.match(one.out, /row 3, duplicate: .*\n +Already on row 2 with a different New URL/);
+    assert.equal(one.code, 1);
+  });
+
   test('a last slash or a capital letter in the path makes a different address', async () => {
     const result = await run(map(`${A}/a,${A}/x,301,`, `${A}/a/,${A}/x,301,`, `${A}/A,${A}/x,301,`));
     assert.match(result.out, /0 to fix, 0 worth a look/);
@@ -83,6 +94,18 @@ describe('the file', () => {
     has(result, 5, 'to-removed');
   });
 
+  test('a 10,000-row chain and a 10,000-row loop are quick', async () => {
+    const size = 10000;
+    for (const [last, kind, message] of [[size, 'chain', `Takes ${size} redirects to arrive. Send it straight to ${A}/${size}`], [0, 'loop', `Comes back to itself after ${size} redirects`]]) {
+      const rows = Array.from({ length: size }, (_, i) => `${A}/${i},${A}/${i + 1 === size ? last : i + 1},301,`);
+      const start = Date.now();
+      const result = await run(map(...rows));
+      has(result, 2, kind);
+      assert.ok(result.out.includes(message));
+      assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
+    }
+  });
+
   test('blank and malformed URLs', async () => {
     const result = await run(map(
       `,${A}/x,301,`, `${A}/a,,301,`, `/b,${A}/x,301,`, `${A}/c,https://,301,`,
@@ -93,10 +116,18 @@ describe('the file', () => {
     for (const row of [4, 5, 6, 7, 8]) has(result, row, 'bad-url');
   });
 
-  test('a login inside an address is flagged and not printed', async () => {
-    const result = await run(map(`https://someone:hunter2@www.example.com/a,${A}/x,301,`));
-    has(result, 2, 'bad-url');
-    assert.doesNotMatch(result.out, /hunter2/);
+  test('a login inside an address is never shown, on screen or in the report', async () => {
+    const report = join(folder, 'login.csv');
+    const logins = ['https://someone:hunter2@www.example.com/a', 'https://hunter2@www.example.com/b', 'someone:hunter2@www.example.com/c',
+      'ftp://someone:hunter2@www.example.com/d', 'https://someone:hun/hunter2@www.example.com/e', 'https://someone:hunter2@www.example.com/f f', 'https:someone:hunter2@www.example.com/g'];
+    const path = save(`Old URL,New URL,Notes\n${logins.map((url) => `${url},${url},was ${url} before`).join('\n').replace('was https://someone:hun/', 'was https://')}\nwww.example.com/@name,${A}/@name,mail me@example.com\n`);
+    const result = await run(path, '--report', report);
+    const written = readFileSync(report, 'utf8');
+    for (let row = 2; row <= 8; row++) has(result, row, 'bad-url');
+    // Row 4's note is left out here: with no https://, nothing marks it as an address.
+    for (const text of [result.out, result.err, written.replace('was someone:hunter2@', '')]) assert.doesNotMatch(text, /hunter2/);
+    assert.match(result.out, /https:\/\/\*\*\*@www\.example\.com\/a/);
+    assert.match(written, /\r\nwww\.example\.com\/@name,https:\/\/www\.example\.com\/@name,mail me@example\.com,/);
   });
 
   test('codes, and rows that say two things', async () => {
@@ -181,6 +212,30 @@ describe('the report', () => {
     assert.equal((await run(report)).code, 1, 'a report can be checked again');
   });
 
+  test('blank rows stay, so row numbers match the map', async () => {
+    const report = join(folder, 'blank-rows.csv');
+    const result = await run(save(`Old URL,New URL\n${A}/a,${A}/x\n\n,\n${A}/b,${A}/b\n\n`), '--report', report);
+    has(result, 5, 'self');
+    const lines = readFileSync(report, 'utf8').split('\r\n');
+    assert.match(lines[4], /\/b,.*self/); // the fifth line is row 5
+    assert.equal(lines.length, 6);
+  });
+
+  test('replaces an older report, but no other file', async () => {
+    const path = map(`${A}/a,${A}/x,301,`);
+    const report = join(folder, 'again.csv');
+    assert.equal((await run(path, '--report', report)).code, 0);
+    assert.equal((await run(path, '--report', report)).code, 0);
+    const others = ['name,phone\nSam,1\n', `Old URL,New URL,Result,Findings\n${A}/a,${A}/x,OK,\n`, `\uFEFFOld URL,New URL,Result,Findings\r\n${A}/a,${A}/x,my own words,\r\n`];
+    for (const content of others) {
+      const other = save(content);
+      const refused = await run(path, '--report', other);
+      assert.match(refused.err, /isn't a report from this script/);
+      assert.equal(refused.code, 1);
+      assert.equal(readFileSync(other, 'utf8'), content);
+    }
+  });
+
   test('will not overwrite the map, or a file that is not a .csv', async () => {
     const path = map(`${A}/a,${A}/x,301,`);
     const original = readFileSync(path, 'utf8');
@@ -210,6 +265,9 @@ describe('--live', () => {
       const { url, method } = request;
       if (url === '/silent') return;
       if (url === '/busy') return send(429);
+      if (url.startsWith('/overloaded')) return send(503);
+      if (url === '/switch') return request.socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n');
+      if (url.startsWith('/to-dead/')) return send(301, { Location: `http://127.0.0.1:1${url}` });
       if (url === '/forever' || url.startsWith('/forever/')) return send(301, { Location: `${url}/x` });
       if (url === '/no-head' && method === 'HEAD') return send(405);
       if (url === '/drops-head' && method === 'HEAD') return request.socket.destroy();
@@ -285,6 +343,45 @@ describe('--live', () => {
     assert.equal(result.code, 1);
   });
 
+  test('a 101 answer is a finding, and the report is still written', async () => {
+    const report = join(folder, 'switch.csv');
+    const result = await live(map(`${base}/switch,${base}/new,301,`, `${base}/moved,${base}/new,301,`), '--report', report);
+    has(result, 2, 'live-no-redirect');
+    assert.match(result.out, /It answered 101/);
+    assert.match(result.out, /OK {3}row 3/);
+    assert.match(readFileSync(report, 'utf8'), /\/switch,.*,101,0,/);
+    assert.equal(result.code, 1);
+  });
+
+  test('a report path that cannot be used stops the run before any request', async () => {
+    const path = map(`${base}/moved,${base}/new,301,`);
+    const missing = await live(path, '--report', join(folder, 'no-such-folder', 'r.csv'));
+    assert.match(missing.err, /Can't write .*Nothing was requested/);
+    const taken = await live(path, '--report', save('name,phone\n'));
+    assert.match(taken.err, /isn't a report from this script/);
+    assert.equal(requests.length, 0);
+    const unused = join(folder, 'unused.csv');
+    await live(path, '--host', 'other.test', '--report', unused);
+    assert.equal(existsSync(unused), false, 'no empty file is left behind');
+  });
+
+  test('stops when a site keeps answering 503, asks once each, and says what was checked', async () => {
+    const report = join(folder, 'busy.csv');
+    const result = await live(map(`${base}/moved,${base}/new,301,`, ...Array.from({ length: 20 }, (_, i) => `${base}/overloaded${i},${base}/new,301,`)), '--report', report);
+    assert.match(result.out, /Stopped early: 127\.0\.0\.1:\d+ said it was too busy \(503\) 3 times in a row\. [45] of 21 rows checked, 1[67] not\. Try again later/);
+    assert.match(result.out, /OK {3}row 2/);
+    assert.ok(requests.length <= 6, `${requests.length} requests`);
+    assert.ok(requests.every((r) => r.method === 'HEAD'));
+    assert.match(readFileSync(report, 'utf8'), /Not checked/);
+    assert.equal(result.code, 1);
+  });
+
+  test('gives up on a dead new site even though the old one answers', async () => {
+    const result = await live(map(...Array.from({ length: 20 }, (_, i) => `${base}/to-dead/${i},${base}/new,301,`)));
+    assert.match(result.out, /Stopped early: 127\.0\.0\.1:1 didn't answer 5 requests in a row/);
+    assert.ok(requests.length <= 7, `${requests.length} requests`);
+  });
+
   test('reports a timeout', async () => {
     const result = await live(map(`${base}/silent,${base}/new,301,`), '--timeout', '1');
     has(result, 2, 'live-no-answer');
@@ -297,7 +394,7 @@ describe('--live', () => {
     const dead = `http://127.0.0.1:${closed.address().port}`;
     await new Promise((resolve) => { closed.close(resolve); });
     const result = await live(map(...Array.from({ length: 12 }, (_, i) => `${dead}/${i},${dead}/x${i},301,`)));
-    assert.match(result.out, /Stopped early: 5 requests in a row got no answer/);
+    assert.match(result.out, /Stopped early: .* didn't answer 5 requests in a row/);
     assert.equal(result.code, 1);
   });
 

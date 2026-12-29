@@ -30,7 +30,7 @@ This is the real output for the sample in step 2:
 
 TO FIX (7)
   row 4, duplicate: https://www.example.com/lawn-care.html
-      Already on row 2, going somewhere else. Keep one.
+      Already on row 2 with a different New URL. Keep one.
   row 5, chain: https://www.example.com/contact-us
       Takes 2 redirects to arrive. Send it straight to https://www.example.com/contact/
   row 7, loop: https://www.example.com/spring
@@ -76,14 +76,16 @@ node check-redirect-map.mjs redirect-map.csv --live
 
 This requests each old URL, follows its redirects one at a time, and prints the status codes, the number of redirects (hops) and the final address. A row passes if it answers 301 or 308 and arrives at its New URL in one hop with a 200, or if a removed page answers 404 or 410. If the map itself says 302, 303 or 307, a temporary redirect passes.
 
+**Only use `--live` with a map you trust.** It requests every address the map lists and follows wherever they redirect, so a map someone else made could point your computer at private addresses on your own network.
+
 Use it on a site you run or have permission to check. It is built to be gentle:
 
 - One site per run. `www` and non-`www` count as the same site. If the map covers several, pick one with `--host old-site.com`. Redirects are followed wherever they lead, including to another site.
 - 500 rows at most, unless you raise it with `--max` (up to 5000). Rows left out are reported as not checked, and the run doesn't pass.
 - At least 250 ms between requests, and 2 rows at a time. Change the gap with `--delay`, 100 ms or more.
 - Each request waits 10 seconds at most (`--timeout`). Each row follows 10 redirects at most.
-- It asks for headers only (HEAD). It sends a normal GET if the server answers HEAD with an error or drops the connection.
-- It stops if the server says 429 (too many requests), or if 5 requests in a row get no answer.
+- It asks for headers only (HEAD). It sends a normal GET if the server drops the connection or answers HEAD with an error (other than 410, 429 or 503).
+- It stops at the first 429 (too many requests), after three 503 answers (too busy) in a row from one site, or when one site leaves 5 requests in a row unanswered. It then says how many rows were checked and shows what it found in them.
 - It sends no cookies, logins or form data. It calls itself `redirect-map-script/1.0`.
 
 Each redirect and each landing page is a request too, so expect about two per row.
@@ -94,9 +96,9 @@ Each redirect and each landing page is a request too, so expect about two per ro
 node check-redirect-map.mjs redirect-map.csv --live --report report.csv
 ```
 
-The report is a copy of your map with Result and Findings columns added. With `--live` it also fills in Tested on, Code seen, Hops and Lands on. If `report.csv` already exists, it is replaced. The script never changes your map. The two findings about the whole map (`mostly-homepage` and `live-not-checked`) are printed but aren't in the report.
+The report is a copy of your map with Result and Findings columns added. With `--live` it also fills in Tested on, Code seen, Hops and Lands on. An older report with the same name is replaced. The script won't replace any other file, and it never changes your map. It tests that it can write the report before it requests anything. The two findings about the whole map (`mostly-homepage` and `live-not-checked`) are printed but aren't in the report.
 
-A cell that starts with `=`, `+`, `-` or `@` gets a `'` in front of it in the report, so a spreadsheet shows it as text and doesn't run it as a formula.
+A cell that starts with `=`, `+`, `-` or `@` gets a `'` in front of it in the report, so a spreadsheet shows it as text and doesn't run it as a formula. If an address has a login in it, like `https://name:password@site`, the login is replaced with `***` in the report and on screen.
 
 ## What each finding means
 
@@ -107,7 +109,7 @@ To fix (exit code 1):
 | `blank-old` | There's no Old URL on the row. |
 | `blank-new` | There's no New URL, and nothing says the page was removed. |
 | `bad-url` | The address isn't complete or valid. |
-| `duplicate` | The same Old URL is on an earlier row with a different New URL. |
+| `duplicate` | The same Old URL is on an earlier row with a different New URL, or New URL is blank on both. |
 | `self` | The row redirects an address to itself. |
 | `loop` | The redirects go in a circle, so the page never loads. |
 | `chain` | The New URL is itself redirected by another row. Point the row at the final page. |
@@ -140,6 +142,7 @@ Worth a look (exit code 0 if there is nothing else):
 ## Limits
 
 - It can't tell you which old addresses are missing from the map, or whether a New URL is a good match. It only checks what's in the file.
+- If an Old URL is listed twice, only the first of those rows is followed for loops and chains.
 - It checks one address per row. It doesn't understand wildcard or pattern rules.
 - `/about` and `/about/` are different addresses, and so are `/About` and `/about`. Add a row for each form your old site used.
 - `--live` sees what a simple script sees. It doesn't run JavaScript, so it misses redirects made by a page's own code. A site that blocks scripts may answer 403 to it and still work in a browser.
