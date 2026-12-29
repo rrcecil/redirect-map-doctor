@@ -85,7 +85,8 @@ Use it on a site you run or have permission to check. It is built to be gentle:
 - At least 250 ms between requests, and 2 rows at a time. Change the gap with `--delay`, 100 ms or more.
 - Each request waits 10 seconds at most (`--timeout`). Each row follows 10 redirects at most.
 - It asks for headers only (HEAD). It sends a normal GET if the server drops the connection or answers HEAD with an error (other than 410, 429 or 503).
-- It stops at the first 429 (too many requests), after three 503 answers (too busy) in a row from one site, or when one site leaves 5 requests in a row unanswered. It then says how many rows were checked and shows what it found in them.
+- It stops if the old site says 429 (too many requests), says 503 (too busy) three times in a row, or leaves 5 requests in a row unanswered. It then says how many rows were checked and shows what it found in them.
+- Trouble on another site that a row redirects to is a finding on that row and doesn't stop the run. If that site says 429, it isn't asked again.
 - It sends no cookies, logins or form data. It calls itself `redirect-map-script/1.0`.
 
 Each redirect and each landing page is a request too, so expect about two per row.

@@ -28,8 +28,8 @@ Exit code: 0 if there is nothing to fix, 1 if there is or the check couldn't run
 const USER_AGENT = 'redirect-map-script/1.0';
 const AT_ONCE = 2; // rows checked side by side
 const MAX_HOPS = 10; // redirects followed per row
-const GIVE_UP_AFTER = 5; // requests in a row that one site doesn't answer
-const BUSY_LIMIT = 3; // 503 answers in a row from one site
+const GIVE_UP_AFTER = 5; // requests in a row that the old site doesn't answer
+const BUSY_LIMIT = 3; // 503 answers in a row from the old site
 const SHOW = 40; // findings printed per section
 const REDIRECTS = [301, 302, 303, 307, 308];
 const LIVE_COLUMNS = ['Tested on', 'Code seen', 'Hops', 'Lands on'];
@@ -133,7 +133,13 @@ function loadMap(path) {
 // ---------- URLs ----------
 
 // Hides the login in any address inside a text: https://name:secret@site becomes https://***@site.
-const hideLogin = (text) => text.replace(/(https?:[\\/]*|[a-z][a-z0-9+.-]*:\/\/)[^\s\\/?#]*@/gi, '$1***@');
+// With a colon in the site part, as in https://name:12#secret@site, the login may run on past a / ? or #.
+const LOGIN = /(https?:[\\/]*|[a-z][a-z0-9+.-]{0,30}:\/\/)(?:[^\\/?#]*@|[^\\/?#@]*:.*@)/gi;
+// Works word by word and stops at the last @, so long text stays quick.
+const hideLogin = (text) => text.replace(/\S+/g, (word) => {
+  const end = word.lastIndexOf('@') + 1;
+  return end ? word.slice(0, end).replace(LOGIN, '$1***@') + word.slice(end) : word;
+});
 // In a cell that isn't a valid address, there's no telling where a login ends, so everything up to the
 // last @ goes. An @ in the path, as in site.com/@name, stays.
 function hideAll(text) {
@@ -161,6 +167,9 @@ function parseUrl(text) {
   }
   if (url.username || url.password) {
     return { problem: 'It has a username or password in it. Take that out.' };
+  }
+  if (/^https?:\/\/[^/?#]*:\d*[/?#].*@/i.test(text)) {
+    return { problem: 'It has a port number and an @, so part of it could be a login. If not, write the @ as %40.' };
   }
   if (!/[.:]/.test(url.hostname) && url.hostname !== 'localhost') {
     return { problem: "It isn't a full site name." };
@@ -309,11 +318,13 @@ function request(url, method, timeout) {
   });
 }
 
-function makeAsker({ delay, timeout }) {
+function makeAsker({ delay, timeout }, oldSite) {
   const answers = new Map(); // each address is asked for once, however many rows lead to it
   const state = { stopped: '' };
-  const inARow = new Map(); // per site: { silent, busy }
+  const leaveAlone = new Set(); // other sites that said 429
   let nextSlot = 0;
+  let silent = 0;
+  let busy = 0;
 
   async function send(url, method) {
     const now = Date.now();
@@ -325,20 +336,26 @@ function makeAsker({ delay, timeout }) {
   }
 
   async function ask(url) {
+    const name = new URL(url).host;
+    if (leaveAlone.has(name)) return { error: 'not requested, because this site already said it was getting too many requests (429)' };
     let answer = await send(url, 'HEAD');
     // Some servers mishandle HEAD, so an error is confirmed with GET. A busy server isn't asked twice.
     if (answer.dropped || (answer.status >= 400 && ![410, 429, 503].includes(answer.status))) answer = await send(url, 'GET');
     if (answer.stopped) return answer;
 
-    // Counted per site: when a new site is down, the old one still answers in between.
-    const name = new URL(url).host;
-    const streak = inARow.get(name) ?? { silent: 0, busy: 0 };
-    streak.silent = answer.error ? streak.silent + 1 : 0;
-    streak.busy = answer.status === 503 ? streak.busy + 1 : 0;
-    inARow.set(name, streak);
-    if (answer.status === 429) state.stopped ||= `${name} said it was getting too many requests (429)`;
-    if (streak.busy >= BUSY_LIMIT) state.stopped ||= `${name} said it was too busy (503) ${BUSY_LIMIT} times in a row`;
-    if (streak.silent >= GIVE_UP_AFTER) state.stopped ||= `${name} didn't answer ${GIVE_UP_AFTER} requests in a row`;
+    // Only the old site can stop the run. Trouble on a page it redirects to is a finding on that row.
+    if (site(new URL(url)) !== oldSite) {
+      if (answer.status === 429) leaveAlone.add(name);
+      return answer;
+    }
+    silent = answer.error ? silent + 1 : 0;
+    busy = answer.status === 503 ? busy + 1 : 0;
+    if (busy >= BUSY_LIMIT) state.stopped ||= `${name} said it was too busy (503) ${BUSY_LIMIT} times in a row`;
+    if (silent >= GIVE_UP_AFTER) state.stopped ||= `${name} didn't answer ${GIVE_UP_AFTER} requests in a row`;
+    if (answer.status === 429) {
+      state.stopped ||= `${name} said it was getting too many requests (429)`;
+      return { stopped: true };
+    }
     return answer;
   }
 
@@ -358,7 +375,7 @@ async function trace(start, asker) {
     seen.add(key(here));
     result.lands = here;
     const answer = await asker.ask(here);
-    if (answer.stopped || answer.status === 429) return { stopped: true };
+    if (answer.stopped) return { stopped: true };
     if (answer.error) return { ...result, error: answer.error };
     result.codes.push(answer.status);
     if (!REDIRECTS.includes(answer.status) || !answer.location) return result;
@@ -449,7 +466,7 @@ async function checkLive(rows, whole, options) {
   }
 
   console.log(`Requesting ${count(queue.length, 'old URL')} on ${sites[0]}, no faster than one request every ${options.delay} ms.\n`);
-  const asker = makeAsker(options);
+  const asker = makeAsker(options, sites[0]);
   let next = 0;
   let shown = 0;
   async function worker() {

@@ -130,6 +130,24 @@ describe('the file', () => {
     assert.match(written, /\r\nwww\.example\.com\/@name,https:\/\/www\.example\.com\/@name,mail me@example\.com,/);
   });
 
+  test('a login that runs past a # or / is hidden, and the row is flagged', async () => {
+    const report = join(folder, 'odd-login.csv');
+    const urls = ['https://bob.smith:12#SECRET@www.example.com', 'https://bob.smith:12/SECRET@www.example.com', 'https://bob.smith:12?SECRET@www.example.com'];
+    const result = await run(save(`Old URL,New URL,Notes\n${urls.map((url) => `${url},${A}/x,was ${url} and https://bob:x/SECRET@www.example.com`).join('\n')}\nhttps://www.example.com:8080/a,${A}/@name,\n`), '--report', report);
+    const written = readFileSync(report, 'utf8');
+    for (const row of [2, 3, 4]) has(result, row, 'bad-url');
+    assert.doesNotMatch(result.out + written, /SECRET/);
+    assert.match(written, /:8080\/a,https:\/\/www\.example\.com\/@name,,OK,/);
+  });
+
+  test('a very long unbroken cell is quick', async () => {
+    const long = 'a'.repeat(300000);
+    const start = Date.now();
+    const result = await run(save(`Old URL,New URL,Notes\n${A}/a,${A}/x,${long}\n${A}/b,${A}/x,${long}@${long}\n${long},${A}/x,${'http:'.repeat(60000)}\n`), '--report', join(folder, 'long.csv'));
+    has(result, 4, 'bad-url');
+    assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
+  });
+
   test('codes, and rows that say two things', async () => {
     const result = await run(map(
       `${A}/a,${A}/x,,`, `${A}/b,${A}/x,302,`, `${A}/c,${A}/x,200,`, `${A}/d,${A}/x,410,`,
@@ -264,10 +282,12 @@ describe('--live', () => {
       const send = (status, headers) => { response.writeHead(status, headers); response.end(); };
       const { url, method } = request;
       if (url === '/silent') return;
-      if (url === '/busy') return send(429);
+      if (url.startsWith('/busy')) return send(429);
       if (url.startsWith('/overloaded')) return send(503);
       if (url === '/switch') return request.socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n');
-      if (url.startsWith('/to-dead/')) return send(301, { Location: `http://127.0.0.1:1${url}` });
+      if (url.startsWith('/to-busy/')) return send(301, { Location: `http://localhost:${server.address().port}/overloaded${url}` });
+      if (url.startsWith('/to-limited/')) return send(301, { Location: `http://localhost:${server.address().port}/busy?${url}` });
+      if (url.startsWith('/to-dead/')) return send(301, { Location: `http://localhost:1${url}` });
       if (url === '/forever' || url.startsWith('/forever/')) return send(301, { Location: `${url}/x` });
       if (url === '/no-head' && method === 'HEAD') return send(405);
       if (url === '/drops-head' && method === 'HEAD') return request.socket.destroy();
@@ -376,10 +396,24 @@ describe('--live', () => {
     assert.equal(result.code, 1);
   });
 
-  test('gives up on a dead new site even though the old one answers', async () => {
-    const result = await live(map(...Array.from({ length: 20 }, (_, i) => `${base}/to-dead/${i},${base}/new,301,`)));
-    assert.match(result.out, /Stopped early: 127\.0\.0\.1:1 didn't answer 5 requests in a row/);
-    assert.ok(requests.length <= 7, `${requests.length} requests`);
+  test('trouble on another site is a finding on each row, not a reason to stop', async () => {
+    for (const [path, kind, message] of [['/to-busy/', 'live-landing-error', /answered 503/], ['/to-dead/', 'live-no-answer', /the request failed/]]) {
+      const result = await live(map(...Array.from({ length: 7 }, (_, i) => `${base}${path}${i},${base}/new,301,`), `${base}/moved,${base}/new,301,`));
+      for (let row = 2; row <= 8; row++) has(result, row, kind);
+      assert.match(result.out, message);
+      assert.match(result.out, /OK {3}row 9/);
+      assert.doesNotMatch(result.out, /Stopped early/);
+      assert.equal(result.code, 1);
+    }
+  });
+
+  test('another site that says 429 is not asked again', async () => {
+    const result = await live(map(...Array.from({ length: 7 }, (_, i) => `${base}/to-limited/${i},${base}/new,301,`), `${base}/moved,${base}/new,301,`));
+    has(result, 2, 'live-landing-error');
+    has(result, 8, 'live-no-answer');
+    assert.match(result.out, /not requested, because this site already said/);
+    assert.match(result.out, /OK {3}row 9/);
+    assert.ok(requests.filter((r) => r.url.startsWith('/busy')).length <= 2);
   });
 
   test('reports a timeout', async () => {
